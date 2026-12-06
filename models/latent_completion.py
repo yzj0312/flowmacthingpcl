@@ -15,29 +15,30 @@ def chamfer_loss(prediction, target):
 
 
 @torch.no_grad()
-def extract_missing_region(gt, partial, threshold=0.03, count=1024):
-    """Threshold GT-to-observation distance, FPS downsample or repeat to fixed size.
-
-    Coordinates MUST share scale/frame. Empty candidate sets raise instead of
-    silently inventing missing geometry. Threshold is in dataset coordinate units.
-    """
-    if threshold <= 0 or count < 1:
-        raise ValueError('threshold/count must be positive')
+def extract_missing_region(gt, partial, threshold=0.03, count=1024, batch_size=8):
+    """Threshold GT-to-observation distance in bounded batches."""
+    if threshold <= 0 or count < 1 or batch_size < 1:
+        raise ValueError('threshold/count/batch_size must be positive')
     if (gt.ndim != 3 or partial.ndim != 3 or gt.shape[-1] != 3
             or partial.shape[-1] != 3 or gt.shape[0] != partial.shape[0]
             or min(gt.shape[1], partial.shape[1]) < 1):
         raise ValueError('expected nonempty paired [B,N,3] clouds')
-    distance = torch.cdist(gt, partial).amin(-1)
+
     regions = []
-    for points, distances in zip(gt, distance):
-        candidates = points[distances > threshold]
-        if candidates.shape[0] == 0:
-            raise ValueError('No missing candidates; inspect threshold/alignment or filter sample')
-        if candidates.shape[0] >= count:
-            region = index_points(candidates[None], fps_indices(candidates[None], count))[0]
-        else:
-            region = candidates.repeat(math.ceil(count / candidates.shape[0]), 1)[:count]
-        regions.append(region)
+    gt = gt.detach().cpu()
+    partial = partial.detach().cpu()
+    for start in range(0, gt.shape[0], batch_size):
+        stop = min(start + batch_size, gt.shape[0])
+        for points, observed in zip(gt[start:stop], partial[start:stop]):
+            distances = torch.cdist(points, observed, compute_mode='donot_use_mm_for_euclid_dist').amin(1)
+            candidates = points[distances > threshold]
+            if candidates.shape[0] == 0:
+                raise ValueError('No missing candidates; inspect threshold/alignment or filter sample')
+            if candidates.shape[0] >= count:
+                region = index_points(candidates[None], fps_indices(candidates[None], count))[0]
+            else:
+                region = candidates.repeat(math.ceil(count / candidates.shape[0]), 1)[:count]
+            regions.append(region)
     return torch.stack(regions)
 
 

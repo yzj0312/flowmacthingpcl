@@ -45,7 +45,8 @@ def main():
         parser.error('epochs and batch-size must be positive')
     data = torch.load(args.data, map_location='cpu', weights_only=True)
     if args.stage != 'sample' and 'missing' not in data:
-        data['missing'] = extract_missing_region(data['gt'], data['partial'], args.threshold)
+        data['missing'] = extract_missing_region(
+            data['gt'], data['partial'], args.threshold, batch_size=8)
     dataset = TensorSamples(data, args.stage)
     if not len(dataset):
         parser.error('empty dataset')
