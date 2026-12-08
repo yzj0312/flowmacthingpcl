@@ -4,6 +4,7 @@ from pathlib import Path
 
 import torch
 
+from metrics.vipc import FSCORE_THRESHOLD, metrics_from_distances, squared_distances
 from models.latent_completion import MissingRegionAutoencoder
 
 
@@ -25,6 +26,8 @@ def main():
     if 'missing' not in data or not torch.is_tensor(data['missing']):
         parser.error('data must contain a missing tensor')
     checkpoint = torch.load(args.checkpoint, map_location='cpu', weights_only=True)
+    if checkpoint.get('stage') != 'ae':
+        parser.error('expected an autoencoder checkpoint')
     model = MissingRegionAutoencoder().to(device)
     model.load_state_dict(checkpoint['model'])
     model.eval()
@@ -39,42 +42,42 @@ def main():
     sums = torch.zeros(len(names), dtype=torch.float64, device=device)
     emd_predictions = []
     emd_targets = []
+    emd_count = min(args.emd_samples, count)
 
     with torch.inference_mode():
         for start in range(0, count, args.batch_size):
             target = data['missing'][start:start + args.batch_size].to(device)
             prediction = model(target)
-            distances = torch.cdist(prediction, target).square()
+            if prediction.shape != target.shape:
+                parser.error('AE diagnostics require equally sized prediction and target clouds')
+            distances = squared_distances(prediction, target)
             pred_dist, pred_idx = distances.min(dim=2)
             target_dist, target_idx = distances.min(dim=1)
 
-            precision = (pred_dist < 0.001).float().mean(dim=1)
-            recall = (target_dist < 0.001).float().mean(dim=1)
-            f_score = 2 * precision * recall / (precision + recall).clamp_min(1e-12)
+            metrics = metrics_from_distances(pred_dist, target_dist)
 
             assigned_to_target = torch.zeros_like(target_dist)
             assigned_to_target.scatter_add_(1, pred_idx, torch.ones_like(pred_idx, dtype=torch.float32))
-            pred_weight = assigned_to_target.gather(1, pred_idx).clamp_min(1e-6).reciprocal()
+            pred_weight = (assigned_to_target.gather(1, pred_idx) + 1e-6).reciprocal()
             assigned_to_pred = torch.zeros_like(pred_dist)
             assigned_to_pred.scatter_add_(1, target_idx, torch.ones_like(target_idx, dtype=torch.float32))
-            target_weight = assigned_to_pred.gather(1, target_idx).clamp_min(1e-6).reciprocal()
+            target_weight = (assigned_to_pred.gather(1, target_idx) + 1e-6).reciprocal()
             dcd = ((1 - torch.exp(-target_dist * 1000) * target_weight).mean(dim=1)
                    + (1 - torch.exp(-pred_dist * 1000) * pred_weight).mean(dim=1)) / 2
 
             values = torch.stack((
-                (pred_dist.mean(dim=1) + target_dist.mean(dim=1)) / 2,
+                metrics['cd_l2'],
                 (pred_dist.sqrt().mean(dim=1) + target_dist.sqrt().mean(dim=1)) / 2,
-                pred_dist.mean(dim=1) + target_dist.mean(dim=1),
+                metrics['cd_l2'],
                 dcd,
-                precision,
-                recall,
-                f_score,
+                metrics['precision'],
+                metrics['recall'],
+                metrics['f_score'],
             ), dim=1)
-            sums += values.sum(dim=0).double()
+            sums += values.sum(dim=0, dtype=torch.float64)
 
-            remaining_emd = max(0, args.emd_samples - len(emd_predictions))
-            if remaining_emd:
-                take = min(remaining_emd, target.shape[0])
+            if start < emd_count:
+                take = min(emd_count - start, target.shape[0])
                 emd_predictions.append(prediction[:take].cpu())
                 emd_targets.append(target[:take].cpu())
 
@@ -83,17 +86,22 @@ def main():
                 print(f'progress={completed}/{count}', flush=True)
 
     report = {
+        'protocol': 'missing-region autoencoder diagnostic',
+        'cd_l2_reduction': 'sum of directional means, unscaled',
+        'cd_t_alias': 'cd_l2',
+        'dcd_alpha': 1000,
+        'dcd_lambda': 1,
         'stage': checkpoint.get('stage'),
         'checkpoint_epoch': checkpoint.get('epoch'),
         'dataset': str(Path(args.data)),
         'samples': count,
         'device': str(device),
-        'fscore_squared_distance_threshold': 0.001,
+        'points': data['missing'].shape[1],
+        'fscore_squared_distance_threshold': FSCORE_THRESHOLD,
         'metrics': {name: float(value) for name, value in zip(names, (sums / count).cpu())},
         'emd_samples': 0,
     }
 
-    emd_count = min(args.emd_samples, count)
     if emd_count:
         try:
             from metrics.EMD.emd_module import emdModule
@@ -108,6 +116,12 @@ def main():
                     distance, _ = emd_metric(predictions[index:index + 1], targets[index:index + 1], 0.05, 3000)
                     emd_values.append(distance.sqrt().mean().item())
             report['emd_samples'] = emd_count
+            report['emd_row_indices'] = list(range(emd_count))
+            if 'indices' in data:
+                ids = data['indices'][:emd_count]
+                report['emd_sample_ids'] = ids.tolist() if torch.is_tensor(ids) else list(ids)
+            report['emd_epsilon'] = 0.05
+            report['emd_iterations'] = 3000
             report['metrics']['emd'] = sum(emd_values) / len(emd_values)
         except Exception as error:
             report['emd_error'] = f'{type(error).__name__}: {error}'

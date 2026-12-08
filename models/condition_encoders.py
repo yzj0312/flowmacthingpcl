@@ -12,10 +12,13 @@ def index_points(points, indices):
 
 
 @torch.no_grad()
-def fps_indices(xyz, count):
+def fps_indices(xyz, count, *, start_at_first=False):
     count = min(count, xyz.shape[1])
     distance = xyz.new_full(xyz.shape[:2], float('inf'))
-    farthest = (xyz - xyz.mean(1, keepdim=True)).square().sum(-1).argmax(1)
+    if start_at_first:
+        farthest = torch.zeros(xyz.shape[0], dtype=torch.long, device=xyz.device)
+    else:
+        farthest = (xyz - xyz.mean(1, keepdim=True)).square().sum(-1).argmax(1)
     indices = torch.empty(xyz.shape[0], count, device=xyz.device, dtype=torch.long)
     for i in range(count):
         indices[:, i] = farthest

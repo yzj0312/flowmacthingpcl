@@ -4,6 +4,7 @@ from pathlib import Path
 
 import torch
 
+from metrics.vipc import FSCORE_THRESHOLD, metrics_from_distances, squared_distances
 from models.latent_completion import MissingRegionAutoencoder, extract_missing_region
 
 
@@ -13,20 +14,10 @@ def pair_metrics(prediction, target, threshold, batch_size):
         for start in range(0, prediction.shape[0], batch_size):
             pred = prediction[start:start + batch_size]
             truth = target[start:start + batch_size]
-            distances = torch.cdist(pred, truth).square()
-            pred_dist = distances.amin(dim=2)
-            target_dist = distances.amin(dim=1)
-            precision = (pred_dist < threshold).float().mean(dim=1)
-            recall = (target_dist < threshold).float().mean(dim=1)
-            f_score = 2 * precision * recall / (precision + recall).clamp_min(1e-12)
-            cd_l2 = (pred_dist.mean(dim=1) + target_dist.mean(dim=1)) / 2
-            for index in range(pred.shape[0]):
-                values.append({
-                    'cd_l2': float(cd_l2[index].item()),
-                    'precision': float(precision[index].item()),
-                    'recall': float(recall[index].item()),
-                    'f_score': float(f_score[index].item()),
-                })
+            distances = squared_distances(pred, truth)
+            metrics = metrics_from_distances(distances.amin(dim=2), distances.amin(dim=1), threshold)
+            values.extend(dict(zip(metrics, row))
+                          for row in torch.stack(tuple(metrics.values()), dim=1).tolist())
     return values
 
 
@@ -40,7 +31,7 @@ def main():
     parser.add_argument('--device', default='cuda:0')
     parser.add_argument('--batch-size', type=int, default=4)
     parser.add_argument('--limit', type=int)
-    parser.add_argument('--fscore-threshold', type=float, default=0.001)
+    parser.add_argument('--fscore-threshold', type=float, default=FSCORE_THRESHOLD)
     parser.add_argument('--missing-threshold', type=float, default=0.03)
     parser.add_argument('--missing-points', type=int, default=1024)
     args = parser.parse_args()
@@ -79,7 +70,7 @@ def main():
     flow_complete = predictions['complete'][:count]
     true_missing = extract_missing_region(
         gt, partial, threshold=args.missing_threshold,
-        count=args.missing_points, batch_size=args.batch_size)
+        count=args.missing_points)
 
     ae_checkpoint = torch.load(args.ae_checkpoint, map_location='cpu', weights_only=True)
     if ae_checkpoint.get('stage') != 'ae' or ae_checkpoint.get('epoch') != 99:
@@ -121,13 +112,20 @@ def main():
     if count == 512:
         expected = flow_report['metrics']
         observed = overall_means['partial_plus_flow_missing_vs_gt']
+        # The fixed historical flow report stored the two-direction average.
+        cached_threshold = flow_report.get('fscore_squared_distance_threshold', FSCORE_THRESHOLD)
+        if args.fscore_threshold != cached_threshold:
+            parser.error('F-score threshold differs from the cached flow report')
         for metric in metric_names:
-            if abs(observed[metric] - expected[metric]) > 1e-5:
+            value = observed[metric] / 2 if metric == 'cd_l2' else observed[metric]
+            if abs(value - expected[metric]) > 1e-5:
                 parser.error(f'cached predictions do not reproduce the flow report metric: {metric}')
 
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
     report = {
+        'protocol': 'completion diagnostic on fixed airplane subset',
+        'cd_l2_reduction': 'sum of directional means, unscaled',
         'device': str(device),
         'samples': count,
         'sample_ids': ids[:count],
@@ -139,6 +137,9 @@ def main():
         'fscore_squared_distance_threshold': args.fscore_threshold,
         'missing_region_threshold': args.missing_threshold,
         'missing_region_points': args.missing_points,
+        'partial_points': partial_points,
+        'complete_prediction_points': flow_complete.shape[1],
+        'gt_points': gt.shape[1],
         'prediction_cache_order_verified': True,
         'overall_means': overall_means,
         'per_sample': [

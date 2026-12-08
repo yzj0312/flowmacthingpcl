@@ -159,6 +159,21 @@ python main.py --stage sample --data test.pt --checkpoint checkpoints/flow.pt --
 
 当前不对完整输出额外去重或重采样。`--device` 可指定设备，默认优先 CUDA，否则 CPU；纯 PyTorch FPS 和完整距离矩阵在较大点云上可能较慢或占用较多内存。
 
+### 任务 1：ShapeNet-ViPC 论文评测
+
+```bash
+python evaluate_task1.py --dataset-root /path/to/ShapeNetViPC-Dataset \
+  --checkpoint checkpoints/flow.pt --output outputs/task1.json
+```
+
+按照 EGIInet 式 (11) 和 XMFnet 官方评测实现，CD-L2 为双向最近邻平方距离的均值之和，表格乘以 1000。F-Score 使用平方距离严格小于 0.001 的点比例计算逐样本调和平均，取值为 0–1。输入 partial、GT 和拼接后的完整预测均使用 2048 点，超出部分通过 FPS 下采样。使用 GT 质心及单位球半径统一坐标尺度，随机图像视角及流采样噪声按样本 ID 固定。先按类别平均，再对八个已知类别等权平均。
+
+默认使用仓库自带的 ViPC 视角样本划分。若采用 GAPM 论文描述的物体互斥划分，传入对应的 `--train-list`、`--test-list` 和 `--split-kind object`。评测报告记录划分类型及重叠数量。`python evaluate_task1.py --audit-split` 可检查清单。
+
+`evaluate_ae_metrics.py` 和 `evaluate_completion_diagnostics.py` 中的 CD-L2 同样采用双向均值之和（原始单位）。缺失区域、未下采样拼接点云以及 EMD 子集结果属于诊断实验。任务 1 主表采用上述完整点云评测入口。
+
+指标依据：[EGIInet](https://arxiv.org/html/2407.02887#S4.SS1)、[XMFnet 官方评测](https://github.com/diegovalsesia/XMFnet/blob/main/eval.py)、[GAPM](https://openaccess.thecvf.com/content/ICCV2025/papers/Xiu_Geometric_Alignment_and_Prior_Modulation_for_View-Guided_Point_Cloud_Completion_ICCV_2025_paper.pdf)。
+
 ## 7. 核心代码
 
 ```text
@@ -193,7 +208,7 @@ python -m unittest discover -s tests -p 'test_*.py'
 4. 16/32/64 步采样的质量与耗时。
 5. 独立、共享、部分共享编码方式的对照；当前基线仅实现独立编码。
 
-当前入口提供训练与采样，尚未包含完整验证集评估、最佳模型选择和基准报告流程。
+训练入口尚未包含验证集评估和最佳模型选择。任务 1 的基准报告由 `evaluate_task1.py` 生成。
 
 ## 9. 来源与许可
 
